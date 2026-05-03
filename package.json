@@ -1,0 +1,31 @@
+{
+  "name": "@gretl/cli",
+  "version": "1.0.0",
+  "description": "CLI for Gretl — start, stop, bridge, expose, and manage local + remote services by name",
+  "main": "dist/index.js",
+  "bin": {
+    "gr": "dist/index.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "prepublishOnly": "npm run build",
+    "dev": "ts-node src/index.ts"
+  },
+  "keywords": [
+    "port",
+    "localhost",
+    "devtools",
+    "service-manager",
+    "cli",
+    "ssh-tunnel"
+  ],
+  "author": "SlowDutch",
+  "license": "MIT",
+  "devDependencies": {
+    "typescript": "^5.0.0",
+    "@types/node": "^20.0.0"
+  }
+}
