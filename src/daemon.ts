@@ -115,6 +115,12 @@ function handlePorts(req: http.IncomingMessage, res: http.ServerResponse, parts:
   const portNum = parseInt(parts[1], 10);
   const svc = services.find((s) => s.port === portNum);
 
+  // GET /ports/:port — single lookup
+  if (req.method === "GET" && parts.length === 2) {
+    if (!svc) return json(res, 404, { error: "Not found" });
+    return json(res, 200, svc);
+  }
+
   // DELETE /ports/:port
   if (req.method === "DELETE" && parts.length === 2) {
     if (!svc) return json(res, 404, { error: "Not found" });
