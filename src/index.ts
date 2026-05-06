@@ -1,6 +1,74 @@
 #!/usr/bin/env node
 
+import { spawn } from "child_process";
+import fs from "fs";
+import path from "path";
+import os from "os";
+
 const BASE = "http://127.0.0.1:27892";
+const GRETL_DIR = path.join(os.homedir(), ".gretl");
+const PID_FILE = path.join(GRETL_DIR, "daemon.pid");
+const LOG_FILE = path.join(GRETL_DIR, "daemon.log");
+
+// ── Daemon management ─────────────────────────────────────────────────────────
+
+function daemonPid(): number | null {
+  try {
+    const pid = parseInt(fs.readFileSync(PID_FILE, "utf8").trim(), 10);
+    process.kill(pid, 0); // throws if not running
+    return pid;
+  } catch { return null; }
+}
+
+function cmdDaemonStart() {
+  if (daemonPid()) { console.log("Gretl daemon is already running."); return; }
+  const daemonScript = path.join(__dirname, "daemon.js");
+  if (!fs.existsSync(daemonScript)) {
+    console.error("Daemon binary not found. Please reinstall @gretl/cli.");
+    process.exit(1);
+  }
+  const child = spawn(process.execPath, [daemonScript], {
+    detached: true,
+    stdio: ["ignore", "ignore", "ignore"],
+  });
+  child.unref();
+  // Wait briefly for daemon to write PID file
+  let attempts = 0;
+  const wait = setInterval(() => {
+    attempts++;
+    if (daemonPid()) {
+      clearInterval(wait);
+      console.log(`Gretl daemon started (pid ${daemonPid()})`);
+      console.log(`Listening on 127.0.0.1:27892 · logs: ${LOG_FILE}`);
+    } else if (attempts > 20) {
+      clearInterval(wait);
+      console.error("Daemon did not start in time. Check logs: " + LOG_FILE);
+      process.exit(1);
+    }
+  }, 200);
+}
+
+function cmdDaemonStop() {
+  const pid = daemonPid();
+  if (!pid) { console.log("Gretl daemon is not running."); return; }
+  try {
+    process.kill(pid, "SIGTERM");
+    fs.rmSync(PID_FILE, { force: true });
+    console.log("Gretl daemon stopped.");
+  } catch (e) {
+    console.error("Failed to stop daemon:", e);
+    process.exit(1);
+  }
+}
+
+function cmdDaemonStatus() {
+  const pid = daemonPid();
+  if (pid) {
+    console.log(`Gretl daemon running (pid ${pid}) · 127.0.0.1:27892`);
+  } else {
+    console.log("Gretl daemon is not running. Start it with: gr daemon start");
+  }
+}
 
 interface PortInfo {
   port: number;
@@ -20,7 +88,9 @@ async function fetchPorts(): Promise<PortInfo[]> {
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return res.json() as Promise<PortInfo[]>;
   } catch {
-    console.error("Cannot connect to Gretl. Make sure the app is running.");
+    console.error("Cannot connect to Gretl daemon.");
+    console.error("  Start it with:  gr daemon start");
+    console.error("  Or download the desktop app at: https://gretl.dev");
     process.exit(1);
   }
 }
@@ -946,6 +1016,13 @@ switch (cmd) {
     if (!arg2) { console.error("Usage: gr group <start|stop|status> <group name>"); process.exit(1); }
     cmdGroup(arg1, arg2);
     break;
+  }
+  case "daemon": {
+    if (arg1 === "start") { cmdDaemonStart(); break; }
+    if (arg1 === "stop")  { cmdDaemonStop();  break; }
+    if (arg1 === "status" || !arg1) { cmdDaemonStatus(); break; }
+    console.error("Usage: gr daemon <start|stop|status>");
+    process.exit(1);
   }
   case undefined:
   case "help":
