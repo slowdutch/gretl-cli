@@ -51,13 +51,18 @@ function loadConfig(): Config {
   if (!fs.existsSync(CONFIG_FILE)) return defaultConfig();
   try {
     const raw = JSON.parse(fs.readFileSync(CONFIG_FILE, "utf8"));
+    // Guard: file must be a plain object, not an array or primitive
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return defaultConfig();
     return { ...defaultConfig(), ...raw };
   } catch { return defaultConfig(); }
 }
 
 function saveConfig(cfg: Config) {
   fs.mkdirSync(DIR, { recursive: true });
-  fs.writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2));
+  // Atomic write: write to temp file then rename so a crash mid-write never corrupts the config
+  const tmp = CONFIG_FILE + ".tmp";
+  fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2));
+  fs.renameSync(tmp, CONFIG_FILE);
 }
 
 // ── Runtime process tracking (not persisted) ──────────────────────────────────
@@ -65,25 +70,59 @@ function saveConfig(cfg: Config) {
 const procs: Map<number, ChildProcess> = new Map();
 const pids: Map<number, number> = new Map();
 
+// ── Live port scanning via lsof (same approach as the desktop app) ────────────
+
+interface LivePort { port: number; pid: number; process: string; }
+
+function scanLivePorts(): Promise<Map<number, LivePort>> {
+  return new Promise((resolve) => {
+    const result = new Map<number, LivePort>();
+    const child = spawn("lsof", ["-iTCP", "-sTCP:LISTEN", "-n", "-P"], { stdio: ["ignore", "pipe", "ignore"] });
+    let out = "";
+    const timer = setTimeout(() => { child.kill(); resolve(result); }, 3000);
+    child.stdout?.on("data", (d: Buffer) => out += d.toString());
+    child.on("close", () => {
+      clearTimeout(timer);
+      for (const line of out.split("\n").slice(1)) {
+        const cols = line.trim().split(/\s+/);
+        if (cols.length < 9) continue;
+        const processName = cols[0];
+        const pid = parseInt(cols[1], 10);
+        const addr = cols[8];
+        const match = addr.match(/:(\d+)$/);
+        if (!match || isNaN(pid)) continue;
+        const port = parseInt(match[1], 10);
+        if (!result.has(port)) result.set(port, { port, pid, process: processName });
+      }
+      resolve(result);
+    });
+    child.on("error", () => { clearTimeout(timer); resolve(result); });
+  });
+}
+
 // ── Build HTTP response shape (mirrors app's PortInfo) ────────────────────────
 
 function isAlive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch { return false; }
 }
 
-function buildPortInfo(port: number, cfg: Config) {
+function buildPortInfo(port: number, cfg: Config, live: Map<number, LivePort>) {
   const key = String(port);
-  const proc = procs.get(port);
-  const pid = pids.get(port) ?? null;
-  const active = proc != null ? true : pid != null ? isAlive(pid) : false;
-  if (!active && pid != null) pids.delete(port);
+  // A port is active if: we spawned it, OR lsof sees it live
+  const managed = procs.has(port) || (pids.has(port) && isAlive(pids.get(port)!));
+  const liveInfo = live.get(port);
+  const active = managed || !!liveInfo;
+  if (!active && pids.has(port)) pids.delete(port);
+
+  const pid = managed ? (pids.get(port) ?? null) : (liveInfo?.pid ?? null);
+  const processName = managed ? (cfg.commands[key] ?? null) : (liveInfo?.process ?? null);
 
   return {
     port,
     name: cfg.names[key] ?? `port-${port}`,
     active,
-    pid: active ? (pid ?? null) : null,
-    process: active ? (cfg.commands[key] ?? null) : null,
+    pid: active ? pid : null,
+    process: active ? processName : null,
     has_command: !!cfg.commands[key],
     has_cwd: !!cfg.cwds[key],
     group: cfg.groups[key] ?? null,
@@ -110,17 +149,18 @@ function readBody(req: http.IncomingMessage): Promise<any> {
 
 // ── Route handlers ────────────────────────────────────────────────────────────
 
-function handlePorts(req: http.IncomingMessage, res: http.ServerResponse, parts: string[]) {
+async function handlePorts(req: http.IncomingMessage, res: http.ServerResponse, parts: string[]) {
   const cfg = loadConfig();
 
-  // GET /ports
+  // GET /ports — live scan so status reflects reality
   if (req.method === "GET" && parts.length === 1) {
-    return json(res, 200, cfg.watched.map((p) => buildPortInfo(p, cfg)));
+    const live = await scanLivePorts();
+    return json(res, 200, cfg.watched.map((p) => buildPortInfo(p, cfg, live)));
   }
 
   // POST /ports — add/update
   if (req.method === "POST" && parts.length === 1) {
-    readBody(req).then((body: any) => {
+    readBody(req).then(async (body: any) => {
       const c = loadConfig();
       const key = String(body.port);
       if (!c.watched.includes(body.port)) c.watched.push(body.port);
@@ -130,7 +170,8 @@ function handlePorts(req: http.IncomingMessage, res: http.ServerResponse, parts:
       if (body.group != null) c.groups[key]   = body.group;
       if (body.links != null) c.links[key]    = body.links;
       saveConfig(c);
-      json(res, 200, buildPortInfo(body.port, c));
+      const live = await scanLivePorts();
+      json(res, 200, buildPortInfo(body.port, c, live));
     });
     return;
   }
@@ -142,7 +183,8 @@ function handlePorts(req: http.IncomingMessage, res: http.ServerResponse, parts:
   // GET /ports/:port
   if (req.method === "GET" && parts.length === 2) {
     if (!cfg.watched.includes(portNum)) return json(res, 404, { error: "Not found" });
-    return json(res, 200, buildPortInfo(portNum, cfg));
+    const live = await scanLivePorts();
+    return json(res, 200, buildPortInfo(portNum, cfg, live));
   }
 
   // DELETE /ports/:port

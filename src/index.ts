@@ -4,6 +4,7 @@ import { spawn } from "child_process";
 import fs from "fs";
 import path from "path";
 import os from "os";
+import { runMcpServer } from "./mcp.js";
 
 const BASE = "http://127.0.0.1:27892";
 const GRETL_DIR = path.join(os.homedir(), ".gretl");
@@ -32,19 +33,24 @@ function cmdDaemonStart() {
     stdio: ["ignore", "ignore", "ignore"],
   });
   child.unref();
-  // Wait briefly for daemon to write PID file
+  // Poll /health until the HTTP server is actually accepting connections
   let attempts = 0;
   const wait = setInterval(() => {
     attempts++;
-    if (daemonPid()) {
-      clearInterval(wait);
-      console.log(`Gretl daemon started (pid ${daemonPid()})`);
-      console.log(`Listening on 127.0.0.1:27892 · logs: ${LOG_FILE}`);
-    } else if (attempts > 20) {
-      clearInterval(wait);
-      console.error("Daemon did not start in time. Check logs: " + LOG_FILE);
-      process.exit(1);
-    }
+    fetch(`${BASE}/health`).then(r => {
+      if (r.ok) {
+        clearInterval(wait);
+        const pid = daemonPid();
+        console.log(`Gretl daemon started (pid ${pid})`);
+        console.log(`Listening on 127.0.0.1:27892 · logs: ${LOG_FILE}`);
+      }
+    }).catch(() => {
+      if (attempts > 25) {
+        clearInterval(wait);
+        console.error("Daemon did not start in time. Check logs: " + LOG_FILE);
+        process.exit(1);
+      }
+    });
   }, 200);
 }
 
@@ -152,17 +158,49 @@ async function cmdList(filter?: string) {
     return a.localeCompare(b);
   });
 
+  // Column widths
+  const COL_STATUS = 10;
+  const COL_PORT   = 7;
+  const COL_NAME   = Math.min(36, Math.max(16, ...list.map(p => p.name.length + 2)));
+  const COL_PID    = 9;
+  const COL_PROC   = 16;
+
+  const dim    = (s: string) => `\x1b[90m${s}\x1b[0m`;
+  const bold   = (s: string) => `\x1b[1m${s}\x1b[0m`;
+  const header = [
+    pad("STATUS",  COL_STATUS),
+    pad("PORT",    COL_PORT),
+    pad("SERVICE", COL_NAME),
+    pad("PID",     COL_PID),
+    "PROCESS",
+  ].join("  ");
+
+  const divider = "─".repeat(COL_STATUS + COL_PORT + COL_NAME + COL_PID + COL_PROC + 8);
+
+  console.log();
+  console.log(dim(header));
+  console.log(dim(divider));
+
   for (const group of sorted) {
-    console.log(`\n\x1b[1m${group.toUpperCase()}\x1b[0m`);
-    for (const p of groups.get(group)!) {
-      const docker = p.is_docker ? " 🐳" : "";
-      const links = p.links?.length ? ` \x1b[34m⛓ ${p.links.map(l => `:${l}`).join(" ")}\x1b[0m` : "";
-      const pid = p.pid ? `\x1b[90m pid ${p.pid}\x1b[0m` : "";
-      console.log(
-        `  ${statusBadge(p)}  ${pad(String(p.port), 6)}${pad(p.name + docker, 32)}${links}${pid}`
-      );
+    const members = groups.get(group)!;
+    const running = members.filter(p => p.active).length;
+    console.log(`\n${bold(group.toUpperCase())}  ${dim(`${running} running / ${members.length} total`)}`);
+
+    for (const p of members) {
+      const status  = p.active ? "\x1b[32m● running\x1b[0m " : "\x1b[33m○ stopped\x1b[0m";
+      const portCol = p.active ? `\x1b[34m${pad(String(p.port), COL_PORT)}\x1b[0m` : `\x1b[33m${pad(String(p.port), COL_PORT)}\x1b[0m`;
+      const docker  = p.is_docker ? " 🐳" : "";
+      const name    = p.active ? pad(p.name + docker, COL_NAME) : `\x1b[33m${pad(p.name + docker, COL_NAME)}\x1b[0m`;
+      const pid     = p.pid    ? dim(pad(String(p.pid), COL_PID)) : dim(pad("—", COL_PID));
+      const proc    = p.process ? dim(p.process) : dim("—");
+      console.log(`${status}  ${portCol}  ${name}  ${pid}  ${proc}`);
     }
   }
+
+  const totalRunning = list.filter(p => p.active).length;
+  console.log();
+  console.log(dim(divider));
+  console.log(dim(`${list.length} ports · `) + `\x1b[32m${totalRunning} running\x1b[0m` + dim(` · ${list.length - totalRunning} stopped · ${sorted.length} groups`));
   console.log();
 }
 
@@ -362,7 +400,34 @@ async function cmdGroup(action: string, group: string) {
     process.exit(1);
   }
 
-  console.log(`\x1b[1m${group.toUpperCase()}\x1b[0m — ${matches.length} port${matches.length !== 1 ? "s" : ""}`);
+  const running = matches.filter(p => p.active).length;
+  const dim  = (s: string) => `\x1b[90m${s}\x1b[0m`;
+  const bold = (s: string) => `\x1b[1m${s}\x1b[0m`;
+
+  if (action === "status") {
+    const COL_STATUS = 10;
+    const COL_PORT   = 7;
+    const COL_NAME   = Math.min(36, Math.max(16, ...matches.map(p => p.name.length + 2)));
+    const COL_PID    = 9;
+
+    console.log();
+    console.log(`${bold(group.toUpperCase())}  ${dim(`${running} running / ${matches.length} total`)}`);
+    console.log(dim("─".repeat(COL_STATUS + COL_PORT + COL_NAME + COL_PID + 16)));
+    console.log(dim(`${pad("STATUS", COL_STATUS)}  ${pad("PORT", COL_PORT)}  ${pad("SERVICE", COL_NAME)}  ${pad("PID", COL_PID)}  PROCESS`));
+
+    for (const p of matches) {
+      const status  = p.active ? "\x1b[32m● running\x1b[0m " : "\x1b[33m○ stopped\x1b[0m";
+      const portCol = p.active ? `\x1b[34m${pad(String(p.port), COL_PORT)}\x1b[0m` : `\x1b[33m${pad(String(p.port), COL_PORT)}\x1b[0m`;
+      const name    = p.active ? pad(p.name, COL_NAME) : `\x1b[33m${pad(p.name, COL_NAME)}\x1b[0m`;
+      const pid     = p.pid ? dim(pad(String(p.pid), COL_PID)) : dim(pad("—", COL_PID));
+      const proc    = p.process ? dim(p.process) : dim("—");
+      console.log(`${status}  ${portCol}  ${name}  ${pid}  ${proc}`);
+    }
+    console.log();
+    return;
+  }
+
+  console.log(`${bold(group.toUpperCase())} — ${matches.length} port${matches.length !== 1 ? "s" : ""}`);
 
   for (const p of matches) {
     if (action === "start") {
@@ -376,13 +441,11 @@ async function cmdGroup(action: string, group: string) {
       }
     } else if (action === "stop") {
       if (!p.active) {
-        console.log(`  \x1b[90m○ ${p.name} :${p.port} already stopped\x1b[0m`);
+        console.log(`  \x1b[33m○ ${p.name} :${p.port} already stopped\x1b[0m`);
       } else {
         await apiPost(`/ports/${p.port}/stop`);
         console.log(`  \x1b[31m■ Stopped ${p.name} :${p.port}\x1b[0m`);
       }
-    } else if (action === "status") {
-      console.log(`  ${statusBadge(p)}  ${p.name} :${p.port}`);
     }
   }
 }
@@ -1015,6 +1078,10 @@ switch (cmd) {
     }
     if (!arg2) { console.error("Usage: gr group <start|stop|status> <group name>"); process.exit(1); }
     cmdGroup(arg1, arg2);
+    break;
+  }
+  case "mcp": {
+    runMcpServer().catch((e) => { console.error(e); process.exit(1); });
     break;
   }
   case "daemon": {
