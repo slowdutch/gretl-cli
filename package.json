@@ -1,6 +1,6 @@
 {
   "name": "@gretl/cli",
-  "version": "1.0.7",
+  "version": "1.0.8",
   "description": "CLI for Gretl — start, stop, bridge, expose, and manage local + remote services by name",
   "type": "module",
   "main": "dist/index.js",

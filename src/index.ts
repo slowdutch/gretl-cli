@@ -962,6 +962,8 @@ function help() {
   gr status 8032             Check if port 8032 is running
   gr open jobs               Open Jobs Board Dashboard in browser
 
+  gr version                 Show CLI version
+
 \x1b[90mGretl must be running for gr to work.\x1b[0m
 `);
 }
@@ -1091,6 +1093,11 @@ switch (cmd) {
     console.error("Usage: gr daemon <start|stop|status>");
     process.exit(1);
   }
+  case "version":
+  case "--version":
+  case "-v":
+    console.log("gr 1.0.8");
+    break;
   case undefined:
   case "help":
   case "--help":
