@@ -4,7 +4,10 @@ import { spawn } from "child_process";
 import fs from "fs";
 import path from "path";
 import os from "os";
+import { fileURLToPath } from "url";
 import { runMcpServer } from "./mcp.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const BASE = "http://127.0.0.1:27892";
 const GRETL_DIR = path.join(os.homedir(), ".gretl");
@@ -88,15 +91,43 @@ interface PortInfo {
   links: number[];
 }
 
+async function ensureDaemon(): Promise<void> {
+  try {
+    const r = await fetch(`${BASE}/health`);
+    if (r.ok) return;
+  } catch { /* not running */ }
+
+  // Auto-start daemon
+  const daemonScript = path.join(__dirname, "daemon.js");
+  if (!fs.existsSync(daemonScript)) {
+    console.error("Daemon not found. Please reinstall @gretl/cli.");
+    process.exit(1);
+  }
+  fs.mkdirSync(GRETL_DIR, { recursive: true });
+  const log = fs.openSync(LOG_FILE, "a");
+  const child = spawn(process.execPath, [daemonScript], {
+    detached: true,
+    stdio: ["ignore", log, log],
+  });
+  child.unref();
+
+  // Wait up to 5s for it to come up
+  for (let i = 0; i < 25; i++) {
+    await new Promise(r => setTimeout(r, 200));
+    try { const r = await fetch(`${BASE}/health`); if (r.ok) return; } catch { /* keep waiting */ }
+  }
+  console.error("Daemon did not start. Check logs: " + LOG_FILE);
+  process.exit(1);
+}
+
 async function fetchPorts(): Promise<PortInfo[]> {
+  await ensureDaemon();
   try {
     const res = await fetch(`${BASE}/ports`);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return res.json() as Promise<PortInfo[]>;
   } catch {
-    console.error("Cannot connect to Gretl daemon.");
-    console.error("  Start it with:  gr daemon start");
-    console.error("  Or download the desktop app at: https://gretl.dev");
+    console.error("Cannot connect to Gretl daemon. Check logs: " + LOG_FILE);
     process.exit(1);
   }
 }
@@ -127,6 +158,7 @@ function pad(s: string, n: number) {
 }
 
 async function apiPost(path: string) {
+  await ensureDaemon();
   const res = await fetch(`${BASE}${path}`, { method: "POST" });
   const body = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error((body as { error?: string }).error ?? `HTTP ${res.status}`);
@@ -1096,7 +1128,7 @@ switch (cmd) {
   case "version":
   case "--version":
   case "-v":
-    console.log("gr 1.0.8");
+    console.log("gr 1.0.9");
     break;
   case undefined:
   case "help":
